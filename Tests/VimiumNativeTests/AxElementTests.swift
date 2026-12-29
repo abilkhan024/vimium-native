@@ -166,6 +166,97 @@ final class AxElementTests: XCTestCase {
       ["0 unhintable-role", "1 unhintable-role", "2 hinted", "2 too-small", "1 offscreen"])
   }
 
+  // Window shows rows 50..<60 of a list scrolled down, optionally followed by
+  // elements that come last no matter the scroll, like table columns. The
+  // last row isn't hinted, it's under the window height minus the status bar
+  private func scrolledList(rows: Int = 200, trailing: [MockAxNode] = []) -> MockAxNode {
+    let items = (0..<rows).map { index in
+      MockAxNode(
+        role: .Button, frame: CGRect(x: 0, y: CGFloat(index - 50) * 20, width: 100, height: 20))
+    }
+    let list = MockAxNode(
+      role: .List, frame: CGRect(x: 0, y: -1000, width: 100, height: CGFloat(rows) * 20),
+      children: items + trailing)
+    return MockAxNode(
+      role: .Window, frame: CGRect(x: 0, y: 0, width: 200, height: 200), children: [list])
+  }
+
+  private func hints(_ window: MockAxNode, binarySearch: Int) async -> (
+    hints: [CGRect], fetches: Int
+  ) {
+    AppOptions.shared.binarySearchChildren = binarySearch
+    defer { AppOptions.shared.binarySearchChildren = 32 }
+    MockAxNode.fetches = 0
+    let result = await AxElement(window).findVisible().compactMap { el in el.bound }
+    return (result, MockAxNode.fetches)
+  }
+
+  func testBinarySearchVisitsOnlyChildrenInsideWindow() async {
+    let window = scrolledList()
+
+    let all = await hints(window, binarySearch: 0)
+    let searched = await hints(window, binarySearch: 32)
+
+    XCTAssertEqual(searched.hints, all.hints)
+    XCTAssertEqual(searched.hints.count, 9)
+    XCTAssertGreaterThan(all.fetches, 200)
+    XCTAssertLessThan(searched.fetches, 50)
+  }
+
+  func testBinarySearchKeepsTrailingElementsOutOfOrder() async {
+    let column = MockAxNode(
+      role: .Button, frame: CGRect(x: 120, y: -1000, width: 20, height: 4000))
+    let sidebar = MockAxNode(role: .Button, frame: CGRect(x: 150, y: 0, width: 40, height: 40))
+    let window = scrolledList(trailing: [column, sidebar])
+
+    let all = await hints(window, binarySearch: 0)
+    let searched = await hints(window, binarySearch: 32)
+
+    XCTAssertEqual(searched.hints, all.hints)
+    XCTAssertEqual(searched.hints.count, 11)
+    XCTAssertLessThan(searched.fetches, 50)
+  }
+
+  func testBinarySearchFallsBackWhenChildrenAreOutOfOrder() async {
+    // Two columns one after another, like a masonry layout, both scrolled
+    // the same way so the order goes before inside after twice
+    let column = (0..<100).map { index in
+      MockAxNode(
+        role: .Button, frame: CGRect(x: 0, y: CGFloat(index - 50) * 20, width: 50, height: 20))
+    }
+    let second = column.map { node in
+      MockAxNode(role: .Button, frame: node.frame!.offsetBy(dx: 100, dy: 0))
+    }
+    let list = MockAxNode(
+      role: .List, frame: CGRect(x: 0, y: -1000, width: 150, height: 2000),
+      children: column + second)
+    let window = MockAxNode(
+      role: .Window, frame: CGRect(x: 0, y: 0, width: 200, height: 200), children: [list])
+
+    let all = await hints(window, binarySearch: 0)
+    let searched = await hints(window, binarySearch: 32)
+
+    XCTAssertEqual(searched.hints.count, 18)
+    XCTAssertEqual(searched.hints, all.hints)
+  }
+
+  func testRecorderLogsChildrenOutsideRange() async {
+    AppOptions.shared.debug = true
+    defer { AppOptions.shared.debug = false }
+
+    TraversalRecorder.begin(app: "test")
+    _ = await hints(scrolledList(rows: 70), binarySearch: 32)
+
+    let reasons = TraversalRecorder.entries.map { entry in entry.reason?.rawValue ?? "hinted" }
+    XCTAssertEqual(reasons.count, 72)
+    XCTAssertEqual(reasons.filter { $0 == "hinted" }.count, 9)
+    XCTAssertEqual(reasons.filter { $0 == "outside-range" }.count, 60)
+    // Tree order is kept, 50 rows before the window come right after the list
+    XCTAssertEqual(reasons[2], "outside-range")
+    XCTAssertEqual(reasons[52], "hinted")
+    XCTAssertEqual(TraversalRecorder.entries.last?.depth, 2)
+  }
+
   func testCopyTextPrefersOwnText() {
     let label = MockAxNode(role: .StaticText, attributes: [kAXValueAttribute: "Child"])
     let field = MockAxNode(

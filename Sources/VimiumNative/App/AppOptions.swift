@@ -149,6 +149,14 @@ final class AppOptions {
   var ignoreEmptyDepth = 0
 
   // EXAMPLE:
+  //   binary_search_children=32
+  // NOTE: Elements with at least this many children binary search the range
+  // of children that intersect the window instead of visiting all of them,
+  // assuming children are ordered the way they are laid out (top to bottom,
+  // then left to right). Makes long lists and pages much faster. 0 disables it
+  var binarySearchChildren = 32
+
+  // EXAMPLE:
   //   debug=true
   // NOTE: Development only, prints timings of the hints pipeline to stdout and
   // records every node visited by the hints traversal with the reason it was
@@ -322,6 +330,8 @@ final class AppOptions {
         try self.axLinkClick = parseBool(value: value, field: key)
       case "ignore_empty_depth":
         try self.ignoreEmptyDepth = parseInt(value: value, field: key)
+      case "binary_search_children":
+        try self.binarySearchChildren = parseInt(value: value, field: key)
       case "debug":
         try self.debug = parseBool(value: value, field: key)
       case "hint_border":

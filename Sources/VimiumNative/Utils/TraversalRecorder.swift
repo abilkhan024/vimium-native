@@ -8,16 +8,26 @@ import Foundation
 // summary is printed to stdout prefixed with [traversal]
 @MainActor
 final class TraversalRecorder {
-  struct Entry {
-    let element: AxElement
+  final class Entry {
+    // Built lazily for nodes the traversal never fetched, see recordOutsideRange
+    lazy var element: AxElement = make()
+    private let make: () -> AxElement
     // nil when hinted
     var reason: AxSkipReason?
     let depth: Int
+
+    init(reason: AxSkipReason?, depth: Int, make: @escaping () -> AxElement) {
+      self.make = make
+      self.reason = reason
+      self.depth = depth
+    }
   }
 
   // Reasons that skip the children, which are then walked separately when
   // writing the log. Cycle is left out since its subtree was already visited
-  private static let pruningReasons: Set<AxSkipReason> = [.noBound, .emptyBound, .offscreen]
+  private static let pruningReasons: Set<AxSkipReason> = [
+    .noBound, .emptyBound, .offscreen, .outsideRange,
+  ]
   // Safety net for walking pruned subtrees, they can be huge (e.g. long pages)
   private static let prunedLimit = 20_000
 
@@ -50,7 +60,20 @@ final class TraversalRecorder {
   // `reason` is only evaluated when recording, so it costs nothing otherwise
   static func record(_ el: AxElement, _ reason: @autoclosure () -> AxSkipReason?) {
     guard enabled else { return }
-    entries.append(Entry(element: el, reason: reason(), depth: el.parents.count))
+    entries.append(Entry(reason: reason(), depth: el.parents.count) { el })
+  }
+
+  // Children skipped by the binary search of AxElement.getChildRanges, they are
+  // only fetched when writing the log so the traversal timings stay the same
+  static func recordOutsideRange(_ children: ArraySlice<AxNode>, parent: AxElement) {
+    guard enabled else { return }
+    let parents = parent.parents + [parent]
+    for child in children {
+      entries.append(
+        Entry(reason: .outsideRange, depth: parents.count) {
+          AxElement(child, parents: parents)
+        })
+    }
   }
 
   // `hints` are the ones actually shown, hinted entries missing from it were
@@ -65,9 +88,9 @@ final class TraversalRecorder {
       if let point = hint.point { pointOwners[point.hashValue] = hint }
     }
     let shown = Set(hints.map { ObjectIdentifier($0) })
-    for i in entries.indices
-    where entries[i].reason == nil && !shown.contains(ObjectIdentifier(entries[i].element)) {
-      entries[i].reason = .duplicatePoint
+    for entry in entries
+    where entry.reason == nil && !shown.contains(ObjectIdentifier(entry.element)) {
+      entry.reason = .duplicatePoint
     }
 
     let window = entries.first?.element.bound
@@ -96,7 +119,8 @@ final class TraversalRecorder {
       "window: \(format(window))",
       "hint_text: \(AppOptions.shared.hintText), "
         + "small_node_threshold: \(AppOptions.shared.smallNodeThreshold), "
-        + "ignore_empty_depth: \(AppOptions.shared.ignoreEmptyDepth)",
+        + "ignore_empty_depth: \(AppOptions.shared.ignoreEmptyDepth), "
+        + "binary_search_children: \(AppOptions.shared.binarySearchChildren)",
       "visited: \(entries.count), \(summary.joined(separator: ", "))",
       prunedSummary,
       "written in \(BenchUtils.ms(BenchUtils.now() - start))",
@@ -201,6 +225,9 @@ final class TraversalRecorder {
         + " <= ignore_empty_depth"
     case .outsideWindow:
       return "bound doesn't intersect window \(format(window)) minus the status bar"
+    case .outsideRange:
+      return "sibling range binary searched against window \(format(window)) ends before it,"
+        + " subtree skipped"
     case .duplicatePoint:
       let owner = el.point.flatMap { point in pointOwners[point.hashValue] }
       return "hint at \(format(el.point)) is taken by \(owner.map { short($0) } ?? "another hint")"
