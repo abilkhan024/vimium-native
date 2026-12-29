@@ -3,6 +3,9 @@ import CoreGraphics
 @testable import VimiumNative
 
 final class MockAxNode: AxNode {
+  // Nodes whose traversal attributes were fetched, i.e. AX round trips
+  nonisolated(unsafe) static var fetches = 0
+
   var role: AxRole?
   var frame: CGRect?
   var children: [MockAxNode]
@@ -36,4 +39,10 @@ final class MockAxNode: AxNode {
   func axActionNames() -> [String] { actions }
 
   func axPerformAction(_ action: String) -> Bool { actions.contains(action) }
+
+  func axTraversalAttributes() -> AxTraversalAttributes {
+    MockAxNode.fetches += 1
+    return AxTraversalAttributes(
+      role: axRole(), position: axPosition(), size: axSize(), children: axChildren())
+  }
 }

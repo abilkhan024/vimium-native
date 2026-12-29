@@ -257,6 +257,17 @@ enum AxSkipReason: String {
   case emptyTraversed = "empty-traversed"
   // Hinted, but dropped because another hint has the same point
   case duplicatePoint = "duplicate-point"
+  // Subtree is skipped, sibling falls outside of the binary searched range of
+  // children intersecting the window, see binary_search_children
+  case outsideRange = "outside-range"
+}
+
+// Where an element lies relative to the window in reading order (top to
+// bottom, then left to right)
+enum AxWindowSide {
+  case before
+  case inside
+  case after
 }
 
 @MainActor
@@ -268,6 +279,15 @@ final class AxElement {
     getInvisibleReason() == .emptyBound ? (parents.last?.emptyDepth ?? 0) + 1 : 0
   }()
   lazy var isHintable: Bool = { BenchUtils.measure("isHintable") { getIsHintable() } }()
+  // Area the children can be seen through, i.e. the window clipped by the
+  // scroll areas on the way down, see binary_search_children
+  lazy var viewport: CGRect? = {
+    guard let parent = parents.last else { return bound }
+    guard AxElement.binarySearch, role == .ScrollArea, let bound, let outer = parent.viewport
+    else { return parent.viewport }
+    let clipped = bound.intersection(outer)
+    return clipped.isNull || clipped.isEmpty ? outer : clipped
+  }()
 
   var role: AxRole?
   var size: CGSize?
@@ -333,6 +353,12 @@ final class AxElement {
     // MARK: - Interactive Controls
     .Slider,
   ]
+
+  // Children probed in addition to the binary search to check their order,
+  // see getChildRanges
+  private static let ORDER_SAMPLES = 8
+
+  private static var binarySearch: Bool { AppOptions.shared.binarySearchChildren >= 0 }
 
   init(_ raw: AxNode, parents: [AxElement] = []) {
     self.raw = raw
@@ -585,12 +611,120 @@ final class AxElement {
       }
       return reason
     }
-    // Element itself can't be hinted outside the window (see getIsHintable),
-    // and its subtree is assumed to stay within its bound, so skip it whole
-    if let window = parents.first?.bound, let bound, !bound.intersects(window) {
+    // Element itself can't be seen outside the viewport, and its subtree is
+    // assumed to stay within its bound, so skip it whole
+    if let viewport = parents.last?.viewport, getWindowSide(viewport, strips: false) != .inside {
       return .offscreen
     }
     return nil
+  }
+
+  // nil when the position or size is missing. Chrome reports elements
+  // scrolled above the scroll area as 1px tall strips on its top edge (the
+  // ones below are 0px on the bottom edge), `strips` places them before. Only
+  // safe for ordering siblings: a real 1px container can hold visible content,
+  // e.g. the root of YouTube Music with fixed position children
+  func getWindowSide(_ window: CGRect, strips: Bool = true) -> AxWindowSide? {
+    guard let bound else { return nil }
+    if bound.maxY <= window.minY { return .before }
+    if strips, bound.height <= 1, bound.minY <= window.minY {
+      return .before
+    }
+    if bound.minY >= window.maxY { return .after }
+    if bound.maxX <= window.minX { return .before }
+    if bound.minX >= window.maxX { return .after }
+    return .inside
+  }
+
+  // Ranges of children to visit, the ones in between are skipped since they
+  // can't intersect the window. Children are assumed to be ordered the way
+  // they are laid out: [inside*] before* inside* after* [inside*]. Ends are
+  // there for elements like table columns or website sidebars, which come
+  // first or last no matter where the content is scrolled to. The middle part
+  // is binary searched instead of visiting every child. Probed children are
+  // kept in `probed` to be reused by the traversal. Yields per probe like
+  // findVisible does per element, returns nothing when cancelled
+  func getChildRanges(_ window: CGRect?, probed: inout [Int: AxElement]) async -> [Range<Int>] {
+    let children = getChildren()
+    let threshold = AppOptions.shared.binarySearchChildren
+    guard AxElement.binarySearch, children.count >= threshold, let window else {
+      return [0..<children.count]
+    }
+    let childParents = parents + [self]
+    var cache = probed
+    defer { probed = cache }
+    func side(_ index: Int) async -> AxWindowSide? {
+      if let el = cache[index] { return el.getWindowSide(window) }
+      await Task.yield()
+      let el = AxElement(children[index], parents: childParents)
+      cache[index] = el
+      BenchUtils.count("binary search probes")
+      return el.getWindowSide(window)
+    }
+    // Children without a bound can't be placed, they are pruned anyway so it
+    // doesn't matter which part they end up in
+    func isPlaced(_ index: Int) async -> Bool {
+      let found = await side(index)
+      return found != nil && found != .inside
+    }
+
+    var head = 0
+    while head < children.count, await !isPlaced(head) {
+      if Task.isCancelled { return [] }
+      head += 1
+    }
+    var tail = children.count
+    while tail > head, await !isPlaced(tail - 1) {
+      if Task.isCancelled { return [] }
+      tail -= 1
+    }
+    guard head < tail else { return [0..<children.count] }
+
+    // First index in head..<tail from `start` whose side is past the edge
+    func partition(from start: Int, _ isPast: (AxWindowSide) -> Bool) async -> Int {
+      var lo = start
+      var hi = tail
+      while lo < hi, !Task.isCancelled {
+        let mid = (lo + hi) / 2
+        var next = mid
+        var found: AxWindowSide?
+        while next < hi, found == nil {
+          found = await side(next)
+          if found == nil { next += 1 }
+        }
+        if let found, !isPast(found) {
+          lo = next + 1
+        } else {
+          hi = mid
+        }
+      }
+      return lo
+    }
+
+    // Order doesn't always hold, e.g. on websites a sidebar can come right
+    // after the content that goes past the window. Sample evenly spaced
+    // children and visit all of them if any probed one is out of order
+    let last = tail - 1
+    for sample in 0...AxElement.ORDER_SAMPLES {
+      _ = await side(head + sample * (last - head) / AxElement.ORDER_SAMPLES)
+    }
+    let start = await partition(from: head) { side in side != .before }
+    let end = await partition(from: start) { side in side == .after }
+    if Task.isCancelled { return [] }
+    BenchUtils.count("binary searched children", by: children.count)
+    let ranks = cache.filter { index, _ in index >= head && index < tail }
+      .sorted { a, b in a.key < b.key }
+      .compactMap { _, el in
+        el.getWindowSide(window).map { side in side == .before ? 0 : side == .inside ? 1 : 2 }
+      }
+    if zip(ranks, ranks.dropFirst()).contains(where: { prev, next in prev > next }) {
+      BenchUtils.count("binary search fallbacks (children out of order)")
+      return [0..<children.count]
+    }
+    let ranges = [0..<head, start..<end, tail..<children.count].filter { range in !range.isEmpty }
+    BenchUtils.count(
+      "binary search kept children", by: ranges.reduce(0) { sum, range in sum + range.count })
+    return ranges
   }
 
   // nil when hinted, otherwise why not, mirrors findVisible
@@ -616,11 +750,21 @@ final class AxElement {
     // Recorded before the children so the log keeps the tree order
     TraversalRecorder.record(self, getSkipReason())
 
+    let children = getChildren()
+    var probed: [Int: AxElement] = [:]
     var childList: [AxElement] = []
-    for child in getChildren() {
-      childList.append(contentsOf: await AxElement(child, parents: parents + [self]).findVisible())
-      if Task.isCancelled { return [] }
+    var next = 0
+    for range in await getChildRanges(viewport, probed: &probed) {
+      TraversalRecorder.recordOutsideRange(children[next..<range.lowerBound], parent: self)
+      for index in range {
+        let child = probed[index] ?? AxElement(children[index], parents: parents + [self])
+        childList.append(contentsOf: await child.findVisible())
+        if Task.isCancelled { return [] }
+      }
+      next = range.upperBound
     }
+    if Task.isCancelled { return [] }
+    TraversalRecorder.recordOutsideRange(children[next...], parent: self)
 
     let result = childList + [self]
     return result.filter({ el in el.isHintable })

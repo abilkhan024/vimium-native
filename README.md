@@ -228,6 +228,14 @@ ax_link_click=true
 # 0 disables it, higher == slower
 ignore_empty_depth=0
 
+# Elements with at least this many children binary search the range of
+# children that are visible instead of visiting all of them, assuming children
+# are ordered the way they are laid out (top to bottom, then left to right).
+# Visibility is also checked against scroll areas, not only the window. Makes
+# long lists and pages much faster, falls back to visiting all children when
+# sampled ones are out of order. -1 disables it
+binary_search_children=-1
+
 # Development only, prints timings of the hints pipeline to stdout and writes
 # every node visited while looking for hints, along with the reason it was
 # skipped, to /tmp/vimium-traversal-<timestamp>.log. Makes hints noticeably slower
