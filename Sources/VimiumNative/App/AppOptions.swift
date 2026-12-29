@@ -151,10 +151,12 @@ final class AppOptions {
   // EXAMPLE:
   //   binary_search_children=32
   // NOTE: Elements with at least this many children binary search the range
-  // of children that intersect the window instead of visiting all of them,
-  // assuming children are ordered the way they are laid out (top to bottom,
-  // then left to right). Makes long lists and pages much faster. 0 disables it
-  var binarySearchChildren = 32
+  // of children that are visible instead of visiting all of them, assuming
+  // children are ordered the way they are laid out (top to bottom, then left
+  // to right). Visibility is also checked against scroll areas, not only the
+  // window. Makes long lists and pages much faster, falls back to visiting all
+  // children when sampled ones are out of order. -1 disables it
+  var binarySearchChildren = -1
 
   // EXAMPLE:
   //   debug=true

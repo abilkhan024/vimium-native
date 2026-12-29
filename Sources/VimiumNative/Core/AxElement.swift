@@ -279,6 +279,15 @@ final class AxElement {
     getInvisibleReason() == .emptyBound ? (parents.last?.emptyDepth ?? 0) + 1 : 0
   }()
   lazy var isHintable: Bool = { BenchUtils.measure("isHintable") { getIsHintable() } }()
+  // Area the children can be seen through, i.e. the window clipped by the
+  // scroll areas on the way down, see binary_search_children
+  lazy var viewport: CGRect? = {
+    guard let parent = parents.last else { return bound }
+    guard AxElement.binarySearch, role == .ScrollArea, let bound, let outer = parent.viewport
+    else { return parent.viewport }
+    let clipped = bound.intersection(outer)
+    return clipped.isNull || clipped.isEmpty ? outer : clipped
+  }()
 
   var role: AxRole?
   var size: CGSize?
@@ -348,6 +357,8 @@ final class AxElement {
   // Children probed in addition to the binary search to check their order,
   // see getChildRanges
   private static let ORDER_SAMPLES = 8
+
+  private static var binarySearch: Bool { AppOptions.shared.binarySearchChildren >= 0 }
 
   init(_ raw: AxNode, parents: [AxElement] = []) {
     self.raw = raw
@@ -600,18 +611,25 @@ final class AxElement {
       }
       return reason
     }
-    // Element itself can't be hinted outside the window (see getIsHintable),
-    // and its subtree is assumed to stay within its bound, so skip it whole
-    if let window = parents.first?.bound, let bound, !bound.intersects(window) {
+    // Element itself can't be seen outside the viewport, and its subtree is
+    // assumed to stay within its bound, so skip it whole
+    if let viewport = parents.last?.viewport, getWindowSide(viewport, strips: false) != .inside {
       return .offscreen
     }
     return nil
   }
 
-  // nil when the position or size is missing
-  func getWindowSide(_ window: CGRect) -> AxWindowSide? {
+  // nil when the position or size is missing. Chrome reports elements
+  // scrolled above the scroll area as 1px tall strips on its top edge (the
+  // ones below are 0px on the bottom edge), `strips` places them before. Only
+  // safe for ordering siblings: a real 1px container can hold visible content,
+  // e.g. the root of YouTube Music with fixed position children
+  func getWindowSide(_ window: CGRect, strips: Bool = true) -> AxWindowSide? {
     guard let bound else { return nil }
     if bound.maxY <= window.minY { return .before }
+    if strips, bound.height <= 1, bound.minY <= window.minY {
+      return .before
+    }
     if bound.minY >= window.maxY { return .after }
     if bound.maxX <= window.minX { return .before }
     if bound.minX >= window.maxX { return .after }
@@ -629,7 +647,7 @@ final class AxElement {
   func getChildRanges(_ window: CGRect?, probed: inout [Int: AxElement]) async -> [Range<Int>] {
     let children = getChildren()
     let threshold = AppOptions.shared.binarySearchChildren
-    guard threshold > 0, children.count >= threshold, let window else {
+    guard AxElement.binarySearch, children.count >= threshold, let window else {
       return [0..<children.count]
     }
     let childParents = parents + [self]
@@ -736,7 +754,7 @@ final class AxElement {
     var probed: [Int: AxElement] = [:]
     var childList: [AxElement] = []
     var next = 0
-    for range in await getChildRanges(parents.first?.bound ?? bound, probed: &probed) {
+    for range in await getChildRanges(viewport, probed: &probed) {
       TraversalRecorder.recordOutsideRange(children[next..<range.lowerBound], parent: self)
       for index in range {
         let child = probed[index] ?? AxElement(children[index], parents: parents + [self])

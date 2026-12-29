@@ -229,11 +229,12 @@ ax_link_click=true
 ignore_empty_depth=0
 
 # Elements with at least this many children binary search the range of
-# children that intersect the window instead of visiting all of them, assuming
-# children are ordered the way they are laid out (top to bottom, then left to
-# right). Makes long lists and pages much faster, falls back to visiting all
-# children when sampled ones are out of order. 0 disables it
-binary_search_children=32
+# children that are visible instead of visiting all of them, assuming children
+# are ordered the way they are laid out (top to bottom, then left to right).
+# Visibility is also checked against scroll areas, not only the window. Makes
+# long lists and pages much faster, falls back to visiting all children when
+# sampled ones are out of order. -1 disables it
+binary_search_children=-1
 
 # Development only, prints timings of the hints pipeline to stdout and writes
 # every node visited while looking for hints, along with the reason it was

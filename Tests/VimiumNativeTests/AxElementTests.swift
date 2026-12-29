@@ -185,7 +185,7 @@ final class AxElementTests: XCTestCase {
     hints: [CGRect], fetches: Int
   ) {
     AppOptions.shared.binarySearchChildren = binarySearch
-    defer { AppOptions.shared.binarySearchChildren = 32 }
+    defer { AppOptions.shared.binarySearchChildren = -1 }
     MockAxNode.fetches = 0
     let result = await AxElement(window).findVisible().compactMap { el in el.bound }
     return (result, MockAxNode.fetches)
@@ -194,7 +194,7 @@ final class AxElementTests: XCTestCase {
   func testBinarySearchVisitsOnlyChildrenInsideWindow() async {
     let window = scrolledList()
 
-    let all = await hints(window, binarySearch: 0)
+    let all = await hints(window, binarySearch: -1)
     let searched = await hints(window, binarySearch: 32)
 
     XCTAssertEqual(searched.hints, all.hints)
@@ -209,7 +209,7 @@ final class AxElementTests: XCTestCase {
     let sidebar = MockAxNode(role: .Button, frame: CGRect(x: 150, y: 0, width: 40, height: 40))
     let window = scrolledList(trailing: [column, sidebar])
 
-    let all = await hints(window, binarySearch: 0)
+    let all = await hints(window, binarySearch: -1)
     let searched = await hints(window, binarySearch: 32)
 
     XCTAssertEqual(searched.hints, all.hints)
@@ -233,7 +233,7 @@ final class AxElementTests: XCTestCase {
     let window = MockAxNode(
       role: .Window, frame: CGRect(x: 0, y: 0, width: 200, height: 200), children: [list])
 
-    let all = await hints(window, binarySearch: 0)
+    let all = await hints(window, binarySearch: -1)
     let searched = await hints(window, binarySearch: 32)
 
     XCTAssertEqual(searched.hints.count, 18)
@@ -255,6 +255,69 @@ final class AxElementTests: XCTestCase {
     XCTAssertEqual(reasons[2], "outside-range")
     XCTAssertEqual(reasons[52], "hinted")
     XCTAssertEqual(TraversalRecorder.entries.last?.depth, 2)
+  }
+
+  func testScrollAreaClipsRowsOutsideOfIt() async {
+    // Rows prepared under the toolbar, outside of the scroll area
+    let underToolbar = MockAxNode(role: .Button, frame: CGRect(x: 0, y: 10, width: 100, height: 20))
+    let visible = MockAxNode(role: .Button, frame: CGRect(x: 0, y: 60, width: 100, height: 20))
+    let content = MockAxNode(
+      role: .Group, frame: CGRect(x: 0, y: -500, width: 100, height: 1000),
+      children: [underToolbar, visible])
+    let scrollArea = MockAxNode(
+      role: .ScrollArea, frame: CGRect(x: 0, y: 50, width: 200, height: 150), children: [content])
+    let window = MockAxNode(
+      role: .Window, frame: CGRect(x: 0, y: 0, width: 200, height: 200), children: [scrollArea])
+
+    let searched = await hints(window, binarySearch: 32)
+    XCTAssertEqual(searched.hints.map { $0.minY }, [60])
+
+    // Window only when it's off, like before
+    let all = await hints(window, binarySearch: -1)
+    XCTAssertEqual(all.hints.map { $0.minY }, [10, 60])
+  }
+
+  func testOnePixelContainerOnScrollAreaEdgeIsTraversed() async {
+    // Like the root of YouTube Music, its children are fixed positioned
+    let button = MockAxNode(role: .Button, frame: CGRect(x: 0, y: 100, width: 100, height: 20))
+    let root = MockAxNode(
+      role: .Group, frame: CGRect(x: 0, y: 50, width: 200, height: 1), children: [button])
+    let scrollArea = MockAxNode(
+      role: .ScrollArea, frame: CGRect(x: 0, y: 50, width: 200, height: 150), children: [root])
+    let window = MockAxNode(
+      role: .Window, frame: CGRect(x: 0, y: 0, width: 200, height: 200), children: [scrollArea])
+
+    let result = await hints(window, binarySearch: 32)
+
+    XCTAssertEqual(result.hints.map { $0.minY }, [100])
+  }
+
+  func testBinarySearchSkipsChromeStripsScrolledAboveScrollArea() async {
+    // Chrome reports elements scrolled above the scroll area as 1px strips on
+    // its top edge, and the ones below as 0px strips on its bottom edge
+    let rows = (0..<200).map { index in
+      let y = CGFloat(index - 50) * 20 + 50
+      let frame =
+        y < 50
+        ? CGRect(x: 0, y: 50, width: 100, height: 1)
+        : y >= 200 ? CGRect(x: 0, y: 200, width: 100, height: 0) : CGRect(x: 0, y: y, width: 100, height: 20)
+      return MockAxNode(
+        role: .Group, frame: frame, children: [MockAxNode(role: .Button, frame: frame)])
+    }
+    let content = MockAxNode(
+      role: .Group, frame: CGRect(x: 0, y: 50, width: 100, height: 150), children: rows)
+    let scrollArea = MockAxNode(
+      role: .ScrollArea, frame: CGRect(x: 0, y: 50, width: 200, height: 150), children: [content])
+    let window = MockAxNode(
+      role: .Window, frame: CGRect(x: 0, y: 0, width: 200, height: 200), children: [scrollArea])
+
+    let all = await hints(window, binarySearch: -1)
+    let searched = await hints(window, binarySearch: 32)
+
+    XCTAssertEqual(searched.hints, all.hints)
+    XCTAssertEqual(searched.hints.count, 7)
+    XCTAssertGreaterThan(all.fetches, 250)
+    XCTAssertLessThan(searched.fetches, 60)
   }
 
   func testCopyTextPrefersOwnText() {
